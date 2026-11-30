@@ -1,0 +1,75 @@
+name: 每日更新 Clash 订阅
+
+on:
+  schedule:
+    # GitHub 的 cron 用 UTC。北京时间 08:00 = UTC 00:00
+    # 设两个时间点是为了防止 GitHub 定时任务偶发延迟/漏跑
+    - cron: '0 0 * * *'   # 北京时间 08:00
+    - cron: '0 1 * * *'   # 北京时间 09:00（备用）
+  workflow_dispatch:      # 允许在 Actions 页面手动点一次测试
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 下载今日订阅并写入 sub.yaml
+        run: |
+          python3 << 'PY'
+          import re, ssl, urllib.request
+          from datetime import datetime, timezone, timedelta
+
+          beijing = datetime.now(timezone(timedelta(hours=8)))
+          base = "https://node.clashnode.vip/uploads"
+          ua = {"User-Agent": "clash-verge/v2.4.2"}
+          ctx = ssl.create_default_context()
+
+          def valid(text):
+              return bool(re.search(
+                  r"(?m)^(mixed-port|port|socks-port|proxies|proxy-groups|rules)\s*:",
+                  text,
+              ))
+
+          chosen = None
+          # 今天没有就回退昨天、前天，避免订阅站晚生成时终端断网
+          for back in range(3):
+              d = beijing - timedelta(days=back)
+              url = f"{base}/{d:%Y}/{d:%m}/1-{d:%Y%m%d}.yaml"
+              try:
+                  req = urllib.request.Request(url, headers=ua)
+                  with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
+                      text = r.read().decode("utf-8", "ignore")
+                  if valid(text):
+                      chosen = (url, text)
+                      print("采用:", url)
+                      break
+                  else:
+                      print("非有效配置，跳过:", url)
+              except Exception as e:
+                  print("下载失败:", url, e)
+
+          if not chosen:
+              raise SystemExit("今日/昨日/前日订阅均不可用，本次不更新")
+
+          url, text = chosen
+          with open("sub.yaml", "w", encoding="utf-8") as f:
+              f.write(text)
+          print("已写入 sub.yaml, 大小:", len(text), "字节")
+          PY
+
+      - name: 提交并推送
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add sub.yaml
+          if git diff --cached --quiet; then
+            echo "内容未变化，无需提交"
+          else
+            git commit -m "更新订阅 $(TZ=Asia/Shanghai date +%Y%m%d)"
+            git push
+          fi
