@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-多源免费 Clash 订阅合并器 v3
+多源免费 Clash 订阅合并器 v4
 --------------------------------------------------
-用 PyYAML 结构化加载 -> 合并去重 -> TCP 筛选 -> safe_dump 生成标准 YAML。
-safe_dump 保证输出 100% 合法 YAML 且非 ASCII 字符被转义（避免乱码/语法错误）。
+1. 抓取多个免费源 -> PyYAML 解析 -> 按 server:port 去重
+2. 延迟+稳定评分：每个节点测 3 次 TCP，按 (成功率, 平均延迟) 排序
+3. 优选前 500 个（稳定、快速），多余的丢弃
+4. 策略组复用同目录 sub.yaml 的模板（节点选择/自动选择/国外媒体/... + rule-providers + rules）
+   只把节点引用替换为优选节点名。
 
-用法：
-    python merge_free_subs.py                 # 正常生成 sub-free.yaml
-    python merge_free_subs.py --no-filter     # 跳过 TCP 筛选
-    python merge_free_subs.py --out xxx.yaml  # 指定输出
-
-依赖：PyYAML（工作流里 pip install pyyaml）
+依赖：PyYAML（工作流 pip install pyyaml）
 """
 
 import os
 import sys
 import ssl
 import socket
+import time
 import argparse
 import concurrent.futures
 import urllib.request
@@ -33,11 +32,12 @@ SOURCES = [
     ("zhuhaiuk",   "https://raw.githubusercontent.com/zhuhaiuk/free-nodes/main/clash_config.yaml"),
 ]
 
-MIN_NODES = 50
-TCP_TIMEOUT = 2.5
-MAX_WORKERS = 80
-PROBE_LIMIT = 800
-# --------------------------------------------------------------------
+FINAL_COUNT = 500        # 最终保留的优选节点数
+CANDIDATE_POOL = 1800    # 参与测速的候选池大小
+PROBES = 3               # 每个节点测几次（稳定性）
+TCP_TIMEOUT = 2.0        # 单次 TCP 超时秒数
+MAX_WORKERS = 100        # 并发线程数
+TEMPLATE_FILE = "sub.yaml"   # 策略组模板（与输出文件同目录）
 
 UA = "clash-verge/v2.4.2"
 CTX = ssl.create_default_context()
@@ -56,42 +56,68 @@ def fetch(url, timeout=40):
 
 
 def load_proxies(url):
-    """加载单个源的 proxies 列表。"""
-    txt = fetch(url)
-    data = yaml.safe_load(txt)
+    data = yaml.safe_load(fetch(url))
     if not isinstance(data, dict):
         return []
-    ps = data.get("proxies") or []
-    out = []
-    for p in ps:
-        if isinstance(p, dict) and p.get("server") and p.get("port"):
-            out.append(p)
-    return out
+    return [p for p in (data.get("proxies") or [])
+            if isinstance(p, dict) and p.get("server") and p.get("port")]
 
 
 def node_key(p):
     return (str(p.get("server", "")).strip(), str(p.get("port", "")).strip(), p.get("type", ""))
 
 
-def tcp_ok(p):
-    host, port = node_key(p)[:2]
+def probe_once(p):
+    """测一次 TCP 连接，返回延迟毫秒；失败返回 None。"""
+    host, port = str(p.get("server")), int(p.get("port"))
+    t0 = time.monotonic()
     try:
-        s = socket.create_connection((host, int(port)), timeout=TCP_TIMEOUT)
+        s = socket.create_connection((host, port), timeout=TCP_TIMEOUT)
         s.close()
-        return True
+        return (time.monotonic() - t0) * 1000
     except Exception:
-        return False
+        return None
 
 
-def build_config(proxies):
-    """生成标准 Clash 配置：proxies 用纯 ASCII 名字，策略组引用之。"""
-    # 统一改成纯 ASCII 安全名字
+def probe_node(p):
+    """测 PROBES 次，返回 (成功率, 平均延迟ms, 节点)。"""
+    lat = []
+    for _ in range(PROBES):
+        r = probe_once(p)
+        if r is not None:
+            lat.append(r)
+    if not lat:
+        return (0, 99999, p)
+    success = len(lat) / PROBES
+    avg = sum(lat) / len(lat)
+    return (success, avg, p)
+
+
+def load_template():
+    """从 sub.yaml 读取策略组模板；失败则回退到内置模板。"""
+    tpl = {}
+    if os.path.exists(TEMPLATE_FILE):
+        try:
+            data = yaml.safe_load(open(TEMPLATE_FILE, encoding="utf-8"))
+            if isinstance(data, dict):
+                tpl["proxy-groups"] = data.get("proxy-groups")
+                tpl["rule-providers"] = data.get("rule-providers")
+                tpl["rules"] = data.get("rules")
+                log(f"已加载策略模板 {TEMPLATE_FILE}")
+        except Exception as e:
+            log(f"读取策略模板失败: {e}")
+    return tpl
+
+
+def build_config(nodes, tpl):
+    """生成配置：优选节点 + 复用 sub.yaml 策略（节点引用替换为优选节点名）。"""
     named = []
-    for i, p in enumerate(proxies, 1):
+    for i, p in enumerate(nodes, 1):
         p = dict(p)
         p["name"] = f"N{i:05d}"
         named.append(p)
     names = [p["name"] for p in named]
+    nset = set(names)
 
     cfg = {
         "port": 7890,
@@ -100,37 +126,56 @@ def build_config(proxies):
         "mode": "rule",
         "log-level": "warning",
         "proxies": named,
-        "proxy-groups": [
-            {
-                "name": "AUTO",
-                "type": "url-test",
-                "proxies": names,
-                "url": "http://www.gstatic.com/generate_204",
-                "interval": 300,
-            },
-            {
-                "name": "FALLBACK",
-                "type": "fallback",
-                "proxies": names,
-                "url": "http://www.gstatic.com/generate_204",
-                "interval": 300,
-            },
-            {
-                "name": "SELECT",
-                "type": "select",
-                "proxies": ["AUTO", "FALLBACK"] + names,
-            },
-        ],
-        "rules": ["MATCH,SELECT"],
     }
-    # allow_unicode=False -> 所有非 ASCII 字符被转义（FlClash 解析后正常显示中文）
+
+    groups = tpl.get("proxy-groups")
+    if groups:
+        # 深拷贝并替换每个组里的节点引用：
+        # 凡是存在于旧模板节点名里的 -> 换成优选节点；保留 DIRECT/REJECT 和组间引用
+        import copy
+        groups = copy.deepcopy(groups)
+        group_names = {g.get("name") for g in groups if isinstance(g, dict)}
+        special = {"DIRECT", "REJECT"}
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            pl = g.get("proxies")
+            if not isinstance(pl, list):
+                continue
+            newpl = []
+            for x in pl:
+                if x in special or x in group_names:
+                    newpl.append(x)          # 保留 DIRECT/REJECT/组引用
+                elif g.get("type") in ("url-test", "fallback", "select"):
+                    newpl.extend(names)      # 原节点列表 -> 全部优选节点
+            # 去重并保持顺序
+            seen, uniq = set(), []
+            for x in newpl:
+                if x not in seen:
+                    seen.add(x)
+                    uniq.append(x)
+            g["proxies"] = uniq
+        cfg["proxy-groups"] = groups
+        if tpl.get("rule-providers"):
+            cfg["rule-providers"] = tpl["rule-providers"]
+        if tpl.get("rules"):
+            cfg["rules"] = tpl["rules"]
+    else:
+        # 内置回退策略
+        cfg["proxy-groups"] = [
+            {"name": "节点选择", "type": "select", "proxies": ["自动选择", "DIRECT"] + names},
+            {"name": "自动选择", "type": "url-test", "proxies": names,
+             "url": "http://www.gstatic.com/generate_204", "interval": 300},
+        ]
+        cfg["rules"] = ["MATCH,节点选择"]
+
     return yaml.safe_dump(cfg, allow_unicode=False, sort_keys=False, default_flow_style=False)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--no-filter", action="store_true")
     ap.add_argument("--out", default="sub-free.yaml")
+    ap.add_argument("--no-probe", action="store_true", help="跳过测速（调试用）")
     args = ap.parse_args()
 
     all_p = []
@@ -141,7 +186,6 @@ def main():
             all_p.extend(ps)
         except Exception as e:
             log(f"[源:{name}] 失败: {type(e).__name__} {e}")
-
     if not all_p:
         log("错误：所有源都失败")
         return 2
@@ -155,29 +199,30 @@ def main():
         uniq.append(p)
     log(f"去重后：{len(uniq)}（原始 {len(all_p)}）")
 
-    final = uniq
-    if not args.no_filter:
-        probe = uniq[:PROBE_LIMIT]
-        log(f"TCP 筛选 {len(probe)} 个...")
+    if args.no_probe:
+        best = [p for p, ok in [(p, True) for p in uniq[:FINAL_COUNT]] if ok]
+    else:
+        pool = uniq[:CANDIDATE_POOL]
+        log(f"测速评分：候选 {len(pool)} 个 × {PROBES} 次 ...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-            results = list(ex.map(tcp_ok, probe))
-        alive = [p for p, ok in zip(probe, results) if ok]
-        log(f"TCP 可用：{len(alive)} / {len(probe)}")
-        combined = alive + uniq[len(probe):]
-        if len(combined) >= MIN_NODES:
-            final = combined
-        else:
-            log("可用不足，回退全量")
-            final = uniq
+            results = list(ex.map(probe_node, pool))
+        # 排序：成功率降序，平均延迟升序
+        results.sort(key=lambda x: (-x[0], x[1]))
+        best = [p for success, avg, p in results if success > 0][:FINAL_COUNT]
+        okcnt = sum(1 for r in results if r[0] > 0)
+        log(f"可用节点：{okcnt} / {len(pool)}，优选保留 {len(best)} 个")
+        if len(best) < FINAL_COUNT:
+            # 不够 500 时，用未测的补足（仍保持可用优先）
+            best += uniq[CANDIDATE_POOL:][: FINAL_COUNT - len(best)]
+            log(f"可用不足 500，已用未测节点补足至 {len(best)}")
 
-    out = build_config(final)
-    # 生成后再自检：能否被 safe_load 解析
-    check = yaml.safe_load(out)
-    assert isinstance(check, dict) and len(check.get("proxies", [])) == len(final), "生成结果自检失败"
-
+    tpl = load_template()
+    out = build_config(best, tpl)
+    chk = yaml.safe_load(out)
+    assert isinstance(chk, dict) and len(chk.get("proxies", [])) == len(best), "自检失败"
     with open(args.out, "w", encoding="utf-8") as f:
         f.write(out)
-    log(f"已生成 {args.out}：{len(final)} 节点，{len(out)} 字节，YAML 自检通过")
+    log(f"已生成 {args.out}：{len(best)} 节点，{len(out)} 字节，策略组 {len(chk.get('proxy-groups', []))} 个，自检通过")
     return 0
 
 
