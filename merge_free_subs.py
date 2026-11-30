@@ -1,30 +1,28 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-多源免费 Clash 订阅合并器
+多源免费 Clash 订阅合并器 v3
 --------------------------------------------------
-每天抓取多个免费 Clash 订阅源 -> 解析 proxies -> 按 server:port 去重
--> TCP 并发筛选可用节点 -> 生成 sub-free.yaml （标准 Clash 配置）
-
-不依赖 PyYAML，纯标准库，可在本地和 GitHub Actions 直接运行。
-
-v2 修复：节点名统一规范化为安全字符并用单引号包裹，
-避免原站点 name 含 [ ] # : 等字符造成 YAML 解析错误。
+用 PyYAML 结构化加载 -> 合并去重 -> TCP 筛选 -> safe_dump 生成标准 YAML。
+safe_dump 保证输出 100% 合法 YAML 且中文转义为 \uXXXX（避免乱码/语法错误）。
 
 用法：
-    python merge_free_subs.py                        # 生成 sub-free.yaml
-    python merge_free_subs.py --no-filter            # 跳过 TCP 筛选（快速）
-    python merge_free_subs.py --out xxx.yaml         # 指定输出文件
+    python merge_free_subs.py                 # 正常生成 sub-free.yaml
+    python merge_free_subs.py --no-filter     # 跳过 TCP 筛选
+    python merge_free_subs.py --out xxx.yaml  # 指定输出
+
+依赖：PyYAML（工作流里 pip install pyyaml）
 """
 
 import os
-import re
 import sys
 import ssl
 import socket
 import argparse
 import concurrent.futures
 import urllib.request
+
+import yaml
 
 # ----------------------------- 可配置区 -----------------------------
 SOURCES = [
@@ -35,10 +33,10 @@ SOURCES = [
     ("zhuhaiuk",   "https://raw.githubusercontent.com/zhuhaiuk/free-nodes/main/clash_config.yaml"),
 ]
 
-MIN_NODES = 50          # 生成文件至少保留的节点数（低于此数则回退全量）
-TCP_TIMEOUT = 2.5       # TCP 连接超时秒数
-MAX_WORKERS = 80        # 并发测试线程数
-PROBE_LIMIT = 800       # 最多对多少个节点做 TCP 测试（控制运行时间）
+MIN_NODES = 50
+TCP_TIMEOUT = 2.5
+MAX_WORKERS = 80
+PROBE_LIMIT = 800
 # --------------------------------------------------------------------
 
 UA = "clash-verge/v2.4.2"
@@ -57,75 +55,26 @@ def fetch(url, timeout=40):
         return r.read().decode("utf-8", "ignore")
 
 
-def parse_proxies(text):
-    """从 Clash YAML 中提取 proxies 段的节点块（纯文本）。"""
-    lines = text.splitlines()
-    start = None
-    for i, ln in enumerate(lines):
-        if re.match(r"^proxies\s*:\s*$", ln):
-            start = i + 1
-            break
-    if start is None:
+def load_proxies(url):
+    """加载单个源的 proxies 列表。"""
+    txt = fetch(url)
+    data = yaml.safe_load(txt)
+    if not isinstance(data, dict):
         return []
-    blocks, cur = [], []
-    for ln in lines[start:]:
-        if ln and not ln[0].isspace() and not ln.startswith("-"):
-            break
-        if re.match(r"^\s*-\s", ln):
-            if cur:
-                blocks.append("\n".join(cur))
-            cur = [ln]
-        elif cur:
-            cur.append(ln)
-    if cur:
-        blocks.append("\n".join(cur))
-    return blocks
-
-
-def node_key(block):
-    """用 server:port 作为去重键。"""
-    s = re.search(r'(?m)^\s*server:\s*["\']?([^"\'\s]+)', block)
-    p = re.search(r'(?m)^\s*port:\s*["\']?(\d+)', block)
-    if s and p:
-        return (s.group(1).strip(), p.group(1).strip())
-    m = re.search(r'["\']([^"\']+)["\']', block)
-    return (m.group(1), "") if m else (block[:60], "")
-
-
-def safe_name(raw, idx):
-    """生成 100% YAML 安全的节点名：只保留中英文/数字/下划线/连字符，加序号。"""
-    s = re.sub(r"[^\w\u4e00-\u9fff\-]", "", raw or "")
-    s = s.strip("-_")
-    s = s[:18]
-    return f"N{idx:05d}-{s}" if s else f"N{idx:05d}"
-
-
-def yaml_single(s):
-    """YAML 单引号字符串（内部的 ' 用 '' 转义）。"""
-    return "'" + s.replace("'", "''") + "'"
-
-
-def rename_block(block, name):
-    """把节点块里的 name 行替换为安全名字（保留其余字段原样）。"""
+    ps = data.get("proxies") or []
     out = []
-    replaced = False
-    for ln in block.splitlines():
-        if re.match(r"^\s*-\s*name\s*:", ln):
-            out.append("- name: " + yaml_single(name))
-            replaced = True
-        elif re.match(r"^\s*name\s*:", ln) and not replaced:
-            indent = len(ln) - len(ln.lstrip())
-            out.append(" " * indent + "name: " + yaml_single(name))
-            replaced = True
-        else:
-            out.append(ln)
-    return "\n".join(out)
+    for p in ps:
+        if isinstance(p, dict) and p.get("server") and p.get("port"):
+            out.append(p)
+    return out
 
 
-def tcp_ok(key):
-    host, port = key
-    if not port:
-        return False
+def node_key(p):
+    return (str(p.get("server", "")).strip(), str(p.get("port", "")).strip(), p.get("type", ""))
+
+
+def tcp_ok(p):
+    host, port = node_key(p)[:2]
     try:
         s = socket.create_connection((host, int(port)), timeout=TCP_TIMEOUT)
         s.close()
@@ -134,118 +83,101 @@ def tcp_ok(key):
         return False
 
 
-def build_config(nodes):
-    """生成标准 Clash 配置：节点 + 自动选择/故障转移/手动选择 + 基础规则。"""
-    # 统一生成安全名字
+def build_config(proxies):
+    """生成标准 Clash 配置：proxies 用纯 ASCII 名字，策略组引用之。"""
+    # 统一改成纯 ASCII 安全名字
     named = []
-    for i, b in enumerate(nodes, 1):
-        m = re.search(r'(?m)^\s*-\s*name:\s*["\']?(.+?)(["\']?)\s*$', b)
-        if not m:
-            m = re.search(r'(?m)^\s*name:\s*["\']?(.+?)(["\']?)\s*$', b)
-        raw = m.group(1).strip().strip('"\'') if m else "Node"
-        nm = safe_name(raw, i)
-        named.append((rename_block(b, nm), nm))
+    for i, p in enumerate(proxies, 1):
+        p = dict(p)
+        p["name"] = f"N{i:05d}"
+        named.append(p)
+    names = [p["name"] for p in named]
 
-    names = [nm for _, nm in named]
-    q = [yaml_single(n) for n in names]  # 策略组里引用的名字同样加引号
-
-    out = []
-    out.append("# 由 merge_free_subs.py 自动生成，多源合并 + TCP 筛选")
-    out.append("port: 7890")
-    out.append("socks-port: 7891")
-    out.append("allow-lan: false")
-    out.append("mode: rule")
-    out.append("log-level: warning")
-    out.append("")
-    out.append("proxies:")
-    for b, _ in named:
-        for ln in b.splitlines():
-            out.append(ln.rstrip())
-    out.append("")
-    out.append("proxy-groups:")
-    out.append("  - name: '自动选择'")
-    out.append("    type: url-test")
-    out.append("    proxies:")
-    for n in q:
-        out.append(f"      - {n}")
-    out.append("    url: http://www.gstatic.com/generate_204")
-    out.append("    interval: 300")
-    out.append("  - name: '故障转移'")
-    out.append("    type: fallback")
-    out.append("    proxies:")
-    for n in q:
-        out.append(f"      - {n}")
-    out.append("    url: http://www.gstatic.com/generate_204")
-    out.append("    interval: 300")
-    out.append("  - name: '手动选择'")
-    out.append("    type: select")
-    out.append("    proxies:")
-    out.append("      - '自动选择'")
-    out.append("      - '故障转移'")
-    for n in q:
-        out.append(f"      - {n}")
-    out.append("  - name: 'DIRECT'")
-    out.append("    type: select")
-    out.append("    proxies: ['DIRECT']")
-    out.append("")
-    out.append("rules:")
-    out.append("  - 'MATCH,手动选择'")
-    out.append("")
-    return "\n".join(out)
+    cfg = {
+        "port": 7890,
+        "socks-port": 7891,
+        "allow-lan": False,
+        "mode": "rule",
+        "log-level": "warning",
+        "proxies": named,
+        "proxy-groups": [
+            {
+                "name": "AUTO",
+                "type": "url-test",
+                "proxies": names,
+                "url": "http://www.gstatic.com/generate_204",
+                "interval": 300,
+            },
+            {
+                "name": "FALLBACK",
+                "type": "fallback",
+                "proxies": names,
+                "url": "http://www.gstatic.com/generate_204",
+                "interval": 300,
+            },
+            {
+                "name": "SELECT",
+                "type": "select",
+                "proxies": ["AUTO", "FALLBACK"] + names,
+            },
+        ],
+        "rules": ["MATCH,SELECT"],
+    }
+    # allow_unicode=False -> 所有非 ASCII 转义为 \uXXXX（FlClash 解析后正常显示）
+    return yaml.safe_dump(cfg, allow_unicode=False, sort_keys=False, default_flow_style=False)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--no-filter", action="store_true", help="跳过 TCP 筛选")
-    ap.add_argument("--out", default="sub-free.yaml", help="输出文件名")
+    ap.add_argument("--no-filter", action="store_true")
+    ap.add_argument("--out", default="sub-free.yaml")
     args = ap.parse_args()
 
-    all_blocks = []
+    all_p = []
     for name, url in SOURCES:
         try:
-            txt = fetch(url)
-            blocks = parse_proxies(txt)
-            log(f"[源:{name}] 抓取成功，节点 {len(blocks)} 个")
-            all_blocks.extend(blocks)
+            ps = load_proxies(url)
+            log(f"[源:{name}] 节点 {len(ps)} 个")
+            all_p.extend(ps)
         except Exception as e:
-            log(f"[源:{name}] 抓取失败: {type(e).__name__} {e}")
+            log(f"[源:{name}] 失败: {type(e).__name__} {e}")
 
-    if not all_blocks:
-        log("错误：所有源都未抓到节点")
+    if not all_p:
+        log("错误：所有源都失败")
         return 2
 
     seen, uniq = set(), []
-    for b in all_blocks:
-        k = node_key(b)
+    for p in all_p:
+        k = node_key(p)
         if k in seen:
             continue
         seen.add(k)
-        uniq.append(b)
-    log(f"去重后节点：{len(uniq)} 个（原始 {len(all_blocks)}）")
+        uniq.append(p)
+    log(f"去重后：{len(uniq)}（原始 {len(all_p)}）")
 
     final = uniq
     if not args.no_filter:
         probe = uniq[:PROBE_LIMIT]
-        log(f"开始 TCP 筛选（测试 {len(probe)} 个）...")
+        log(f"TCP 筛选 {len(probe)} 个...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-            results = list(ex.map(lambda b: tcp_ok(node_key(b)), probe))
-        alive = [b for b, ok in zip(probe, results) if ok]
-        log(f"TCP 可用节点：{len(alive)} / {len(probe)}")
-        rest = uniq[len(probe):]
-        combined = alive + rest
+            results = list(ex.map(tcp_ok, probe))
+        alive = [p for p, ok in zip(probe, results) if ok]
+        log(f"TCP 可用：{len(alive)} / {len(probe)}")
+        combined = alive + uniq[len(probe):]
         if len(combined) >= MIN_NODES:
             final = combined
-            log(f"采用筛选结果 + 未测节点，共 {len(final)} 个")
         else:
-            log(f"可用节点不足 {MIN_NODES}，回退全量去重节点")
+            log("可用不足，回退全量")
             final = uniq
-    else:
-        log("跳过 TCP 筛选")
 
     out = build_config(final)
+    # 生成后再自检：能否被 safe_load 解析
+    check = yaml.safe_load(out)
+    assert isinstance(check, dict) and len(check.get("proxies", [])) == len(final), "生成结果自检失败"
+
     with open(args.out, "w", encoding="utf-8") as f:
         f.write(out)
-    log(f"已生成 {args.out}，最终节点数：{len(final)}，大小：{len(out)} 字节")
+    log(f"已生成 {args.out}：{len(final)} 节点，{len(out)} 字节，YAML 自检通过")
     return 0
 
 
