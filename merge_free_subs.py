@@ -7,7 +7,9 @@
 -> TCP 并发筛选可用节点 -> 生成 sub-free.yaml （标准 Clash 配置）
 
 不依赖 PyYAML，纯标准库，可在本地和 GitHub Actions 直接运行。
-生成文件至少保留 MIN_NODES 个节点；不足时回退为"不去重不过滤的全量节点"。
+
+v2 修复：节点名统一规范化为安全字符并用单引号包裹，
+避免原站点 name 含 [ ] # : 等字符造成 YAML 解析错误。
 
 用法：
     python merge_free_subs.py                        # 生成 sub-free.yaml
@@ -67,7 +69,6 @@ def parse_proxies(text):
         return []
     blocks, cur = [], []
     for ln in lines[start:]:
-        # 遇到顶层新段（非缩进、且不是 "- "）即结束
         if ln and not ln[0].isspace() and not ln.startswith("-"):
             break
         if re.match(r"^\s*-\s", ln):
@@ -91,15 +92,34 @@ def node_key(block):
     return (m.group(1), "") if m else (block[:60], "")
 
 
-def node_name(block):
-    m = re.search(r'(?m)^\s*-\s*name:\s*["\']?(.+?)(["\']?)\s*$', block)
-    if not m:
-        m = re.search(r'(?m)^\s*name:\s*["\']?(.+?)(["\']?)\s*$', block)
-    if m:
-        name = m.group(1).strip().strip('"\'')
-        name = name.replace('"', "").replace("'", "")
-        return name[:60] if name else "node"
-    return "node"
+def safe_name(raw, idx):
+    """生成 100% YAML 安全的节点名：只保留中英文/数字/下划线/连字符，加序号。"""
+    s = re.sub(r"[^\w\u4e00-\u9fff\-]", "", raw or "")
+    s = s.strip("-_")
+    s = s[:18]
+    return f"N{idx:05d}-{s}" if s else f"N{idx:05d}"
+
+
+def yaml_single(s):
+    """YAML 单引号字符串（内部的 ' 用 '' 转义）。"""
+    return "'" + s.replace("'", "''") + "'"
+
+
+def rename_block(block, name):
+    """把节点块里的 name 行替换为安全名字（保留其余字段原样）。"""
+    out = []
+    replaced = False
+    for ln in block.splitlines():
+        if re.match(r"^\s*-\s*name\s*:", ln):
+            out.append("- name: " + yaml_single(name))
+            replaced = True
+        elif re.match(r"^\s*name\s*:", ln) and not replaced:
+            indent = len(ln) - len(ln.lstrip())
+            out.append(" " * indent + "name: " + yaml_single(name))
+            replaced = True
+        else:
+            out.append(ln)
+    return "\n".join(out)
 
 
 def tcp_ok(key):
@@ -115,11 +135,22 @@ def tcp_ok(key):
 
 
 def build_config(nodes):
-    """生成标准 Clash 配置：节点 + 自动选择/故障转移/直连策略组 + 基础规则。"""
-    names = [node_name(b) for b in nodes]
+    """生成标准 Clash 配置：节点 + 自动选择/故障转移/手动选择 + 基础规则。"""
+    # 统一生成安全名字
+    named = []
+    for i, b in enumerate(nodes, 1):
+        m = re.search(r'(?m)^\s*-\s*name:\s*["\']?(.+?)(["\']?)\s*$', b)
+        if not m:
+            m = re.search(r'(?m)^\s*name:\s*["\']?(.+?)(["\']?)\s*$', b)
+        raw = m.group(1).strip().strip('"\'') if m else "Node"
+        nm = safe_name(raw, i)
+        named.append((rename_block(b, nm), nm))
+
+    names = [nm for _, nm in named]
+    q = [yaml_single(n) for n in names]  # 策略组里引用的名字同样加引号
+
     out = []
     out.append("# 由 merge_free_subs.py 自动生成，多源合并 + TCP 筛选")
-    out.append("# 生成时间见 GitHub Actions 提交记录")
     out.append("port: 7890")
     out.append("socks-port: 7891")
     out.append("allow-lan: false")
@@ -127,38 +158,38 @@ def build_config(nodes):
     out.append("log-level: warning")
     out.append("")
     out.append("proxies:")
-    for b in nodes:
+    for b, _ in named:
         for ln in b.splitlines():
             out.append(ln.rstrip())
     out.append("")
     out.append("proxy-groups:")
-    out.append("  - name: 自动选择")
+    out.append("  - name: '自动选择'")
     out.append("    type: url-test")
     out.append("    proxies:")
-    for n in names:
+    for n in q:
         out.append(f"      - {n}")
     out.append("    url: http://www.gstatic.com/generate_204")
     out.append("    interval: 300")
-    out.append("  - name: 故障转移")
+    out.append("  - name: '故障转移'")
     out.append("    type: fallback")
     out.append("    proxies:")
-    for n in names:
+    for n in q:
         out.append(f"      - {n}")
     out.append("    url: http://www.gstatic.com/generate_204")
     out.append("    interval: 300")
-    out.append("  - name: 手动选择")
+    out.append("  - name: '手动选择'")
     out.append("    type: select")
     out.append("    proxies:")
-    out.append("      - 自动选择")
-    out.append("      - 故障转移")
-    for n in names:
+    out.append("      - '自动选择'")
+    out.append("      - '故障转移'")
+    for n in q:
         out.append(f"      - {n}")
-    out.append("  - name: DIRECT")
+    out.append("  - name: 'DIRECT'")
     out.append("    type: select")
-    out.append("    proxies: [DIRECT]")
+    out.append("    proxies: ['DIRECT']")
     out.append("")
     out.append("rules:")
-    out.append("  - MATCH,手动选择")
+    out.append("  - 'MATCH,手动选择'")
     out.append("")
     return "\n".join(out)
 
@@ -183,7 +214,6 @@ def main():
         log("错误：所有源都未抓到节点")
         return 2
 
-    # 去重（按 server:port）
     seen, uniq = set(), []
     for b in all_blocks:
         k = node_key(b)
@@ -201,7 +231,6 @@ def main():
             results = list(ex.map(lambda b: tcp_ok(node_key(b)), probe))
         alive = [b for b, ok in zip(probe, results) if ok]
         log(f"TCP 可用节点：{len(alive)} / {len(probe)}")
-        # 保留未测的节点，保证数量；可用节点排前面
         rest = uniq[len(probe):]
         combined = alive + rest
         if len(combined) >= MIN_NODES:
