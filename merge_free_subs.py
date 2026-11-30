@@ -4,7 +4,7 @@
 多源免费 Clash 订阅合并器 v3
 --------------------------------------------------
 用 PyYAML 结构化加载 -> 合并去重 -> TCP 筛选 -> safe_dump 生成标准 YAML。
-safe_dump 保证输出 100% 合法 YAML 且中文转义为 \uXXXX（避免乱码/语法错误）。
+safe_dump 保证输出 100% 合法 YAML 且非 ASCII 字符被转义（避免乱码/语法错误）。
 
 用法：
     python merge_free_subs.py                 # 正常生成 sub-free.yaml
@@ -123,7 +123,7 @@ def build_config(proxies):
         ],
         "rules": ["MATCH,SELECT"],
     }
-    # allow_unicode=False -> 所有非 ASCII 转义为 \uXXXX（FlClash 解析后正常显示）
+    # allow_unicode=False -> 所有非 ASCII 字符被转义（FlClash 解析后正常显示中文）
     return yaml.safe_dump(cfg, allow_unicode=False, sort_keys=False, default_flow_style=False)
 
 
