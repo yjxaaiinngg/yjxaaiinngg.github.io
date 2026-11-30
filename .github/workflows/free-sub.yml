@@ -1,0 +1,59 @@
+name: 每日更新免费合并订阅
+
+on:
+  schedule:
+    # UTC 时间。北京时间 08:00 / 20:00 各一次（时区相差8小时）
+    - cron: '0 0 * * *'   # 北京时间 08:00
+    - cron: '0 12 * * *'  # 北京时间 20:00
+  workflow_dispatch:      # 手动触发测试
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 合并多源并 TCP 筛选
+        run: python merge_free_subs.py --out sub-free.yaml
+
+      - name: 校验生成结果
+        run: |
+          python3 - << 'PY'
+          import re, sys
+          txt = open("sub-free.yaml", encoding="utf-8").read()
+          m = re.search(r"(?m)^proxies:\s*$", txt)
+          n = 0
+          if m:
+              for ln in txt[m.end():].splitlines():
+                  if ln and not ln[0].isspace() and not ln.startswith("-"):
+                      break
+                  if re.match(r"^\s*-\s", ln):
+                      n += 1
+          print("生成节点数:", n)
+          if n < 50:
+              sys.exit("错误：节点数不足 50，放弃提交")
+          if "proxy-groups:" not in txt or "rules:" not in txt:
+              sys.exit("错误：配置结构不完整")
+          PY
+
+      - name: 提交并推送
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add sub-free.yaml
+          if git diff --cached --quiet; then
+            echo "内容未变化，无需提交"
+          else
+            git commit -m "更新免费合并订阅 $(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
+            git push
+          fi
