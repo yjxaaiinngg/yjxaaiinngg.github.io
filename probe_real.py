@@ -17,8 +17,7 @@ import os, sys, ssl, time, json, gzip, urllib.request, urllib.parse, subprocess
 import concurrent.futures
 import yaml
 
-BASE = "https://raw.githubusercontent.com/MetaCubeX/mihomo/releases/download/v1.19.34"
-MIHOMO_GZ = f"{BASE}/mihomo-linux-amd64-v1.19.34.gz"
+MIHOMO_API = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
 
 SOURCES = [
     "https://raw.githubusercontent.com/anaer/Sub/main/clash.yaml",
@@ -40,10 +39,26 @@ CTX = ssl.create_default_context(); CTX.check_hostname = False; CTX.verify_mode 
 def log(m): print(m, flush=True)
 
 
-def fetch(url, timeout=40):
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
+def fetch(url, timeout=40, headers=None):
+    h = {"User-Agent": UA}
+    if headers: h.update(headers)
+    req = urllib.request.Request(url, headers=h)
     with urllib.request.urlopen(req, timeout=timeout, context=CTX) as r:
         return r.read()
+
+
+def get_mihomo_url():
+    """从 GitHub API 动态获取 linux-amd64 内核下载地址。"""
+    data = json.loads(fetch(MIHOMO_API, 30,
+                            {"Accept": "application/vnd.github+json"}).decode("utf-8", "ignore"))
+    for a in data.get("assets", []):
+        if a["name"] == "mihomo-linux-amd64-v1.19.34.gz" or (
+            a["name"].startswith("mihomo-linux-amd64-") and a["name"].endswith(".gz")
+            and "-go" not in a["name"] and "compatible" not in a["name"] and "v2-" not in a["name"]
+            and "v3-" not in a["name"]
+        ):
+            return a["browser_download_url"]
+    raise RuntimeError("未找到 mihomo linux-amd64 内核")
 
 
 def load_proxies(url):
@@ -62,8 +77,10 @@ def api(path, timeout=10):
 
 def main():
     # 1. 下载内核
-    log("下载 mihomo 内核...")
-    gz = fetch(MIHOMO_GZ, 120)
+    log("获取 mihomo 内核地址...")
+    mihomo_url = get_mihomo_url()
+    log(f"下载内核: {mihomo_url}")
+    gz = fetch(mihomo_url, 180, {"Accept": "application/octet-stream"})
     with open("mihomo.gz", "wb") as f: f.write(gz)
     with gzip.open("mihomo.gz", "rb") as f: core = f.read()
     with open("mihomo", "wb") as f: f.write(core)
