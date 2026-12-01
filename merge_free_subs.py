@@ -182,7 +182,16 @@ def select_nodes(alive, dead, full_pool):
     fill(TARGET_TOTAL)
     if len(chosen) < TARGET_TOTAL:
         log(f"警告：全量池不足 {TARGET_TOTAL}，最终 {len(chosen)} 个")
-    return chosen[:max(TARGET_TOTAL, 200)]
+    # 最终严格按 node_key 去重一次，保证节点数 == 名字数 == 引用数
+    final, seen2 = [], set()
+    for p in chosen[:max(TARGET_TOTAL, 200)]:
+        k = node_key(p)
+        if k in seen2:
+            continue
+        seen2.add(k)
+        final.append(p)
+    log(f"最终严格去重后 {len(final)} 个")
+    return final
 
 
 def build_config(nodes, tpl):
@@ -197,6 +206,7 @@ def build_config(nodes, tpl):
         q["name"] = f"{REGION_CN.get(r, '其他')}N{counters[r]:04d}"
         named.append(q)
     names = [p["name"] for p in named]
+    assert len(names) == len(set(names)), "节点名出现重复，无法生成有效配置"
 
     cfg = {
         "port": 7890, "socks-port": 7891, "allow-lan": False,
