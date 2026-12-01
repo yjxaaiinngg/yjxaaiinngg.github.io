@@ -117,13 +117,32 @@ def load_template():
     return tpl
 
 
-def select_nodes(alive, dead):
-    """按地区配额精选节点：保证每个必需地区 >= REGION_MIN，总数 >= TARGET_TOTAL。"""
+def select_nodes(alive, dead, full_pool=None):
+    """按地区配额精选节点：保证每个必需地区 >= REGION_MIN，总数 >= TARGET_TOTAL。
+
+    关键：机房 IP 探测会误杀 HK/KR 等节点（这些节点往往禁止机房但允许家庭网络），
+    因此必需地区的配额节点直接从全量池选取，不依赖机房 TCP 结果。
+    """
     by_region = {r: [] for r in REQUIRED_REGIONS + ["OTHER"]}
     for p in alive:
         by_region[region_of(p)].append(p)
     for r, ps in by_region.items():
-        log(f"  地区 {r}: {len(ps)} 个存活节点")
+        log(f"  地区 {r}: {len(ps)} 个机房存活节点")
+
+    # 必需地区：机房存活不足时，从全量池补齐（这些节点由 FlClash 在用户网络里测速）
+    if full_pool:
+        alive_keys = {node_key(p) for p in alive}
+        full_by_region = {r: [] for r in REQUIRED_REGIONS}
+        for p in full_pool:
+            r = region_of(p)
+            if r in REQUIRED_REGIONS and node_key(p) not in alive_keys:
+                full_by_region[r].append(p)
+        for r in REQUIRED_REGIONS:
+            have = len(by_region[r])
+            if have < REGION_MIN:
+                need = REGION_MIN - have
+                by_region[r].extend(full_by_region[r][:need])
+                log(f"  地区 {r} 机房存活不足，从全量池补 {need} 个（交由 FlClash 实测）")
 
     chosen = []
     seen = set()
@@ -141,14 +160,11 @@ def select_nodes(alive, dead):
                 break
         return cnt
 
-    # 1) 先满足各地区最低配额
+    # 1) 先满足各地区最低配额（地区节点从对应地区池取，不用 OTHER 冒充）
     for r in REQUIRED_REGIONS:
         got = add(by_region[r], REGION_MIN)
         if got < REGION_MIN:
-            # 配额不足：用 OTHER 补足该地区的缺口（保证总数优先）
-            need = REGION_MIN - got
-            log(f"  警告 {r} 存活不足 {REGION_MIN}，从 OTHER 补 {need}")
-            add(by_region["OTHER"], need)
+            log(f"  警告：{r} 实际只有 {got} 个节点，低于配额 {REGION_MIN}")
 
     # 2) 补足到目标总数：各地区按比例均衡补充
     def fill_more():
@@ -263,7 +279,7 @@ def main():
     dead = [p for p, ok in zip(probe, flags) if not ok] + uniq[PROBE_POOL:]
     log(f"TCP 存活 {len(alive)} / {len(probe)}")
 
-    chosen = select_nodes(alive, dead)
+    chosen = select_nodes(alive, dead, full_pool=uniq)
 
     # 统计最终地区分布
     from collections import Counter
