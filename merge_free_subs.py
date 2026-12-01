@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-多源免费 Clash 订阅合并器 v5
+多源免费 Clash 订阅合并器 v6
 --------------------------------------------------
-策略：机房 IP 与家庭网络出口不同，机房协议测速会把家里能用的节点误杀。
-因此本脚本只做轻量 TCP 存活探测（剔除彻底失效的），按地区配额精选节点，
-真正的"可用节点"由 FlClash 在用户自己的网络里用 url-test 组测出。
-
-规则：
-  - 汇集多源 -> 去重 -> TCP 存活探测
-  - 精选 >= 200 个（目标 500），其中 US/JP/KR/HK/RU 各 >= 20
-  - 策略组/规则复用 sub.yaml 模板
-  - 节点名纯 ASCII，PyYAML safe_dump 保证语法合法、无乱码
+v6 变更：
+  - 精选池扩大到 800（提升用户侧真实可用节点数到 20+）
+  - 配额：美国/日本 >= 40，韩国/香港/俄罗斯 >= 20
+  - 节点名按地区前缀 + 地区内独立编号：美国N0001 / 日本N0001 ...
+  - 必需地区配额从全量池保底（机房 TCP 会误杀 HK/KR 等节点）
+  - 策略组/规则复用 sub.yaml；PyYAML safe_dump 保证语法合法
 
 依赖：PyYAML
 """
@@ -20,7 +17,6 @@ import os
 import re
 import ssl
 import sys
-import time
 import socket
 import argparse
 import concurrent.futures
@@ -40,13 +36,21 @@ SOURCES = [
     "https://raw.githubusercontent.com/VPN-Subcription-Links/ClashX-V2Ray-TopFreeProxy/main/combine/clash.config.yaml",
 ]
 
-TARGET_TOTAL = 500          # 精选节点总数（>= 200 要求）
-REGION_MIN = 20             # 美/日/韩/港/俄 每个地区最少节点数
-REQUIRED_REGIONS = ["US", "JP", "KR", "HK", "RU"]
-PROBE_POOL = 2500           # 最多对多少个节点做 TCP 存活探测
+TARGET_TOTAL = 800          # 精选节点总数（扩大池 -> 更多真实可用）
+REGION_MIN = {
+    "US": 40, "JP": 40, "KR": 20, "HK": 20, "RU": 20,
+}
+REQUIRED_REGIONS = list(REGION_MIN.keys())
+PROBE_POOL = 4000           # TCP 存活探测上限
 TCP_TIMEOUT = 2.0
-MAX_WORKERS = 120
+MAX_WORKERS = 150
 TEMPLATE_FILE = "sub.yaml"
+
+REGION_CN = {
+    "US": "美国", "JP": "日本", "KR": "韩国", "HK": "香港", "RU": "俄罗斯",
+    "SG": "新加坡", "TW": "台湾", "GB": "英国", "DE": "德国", "FR": "法国",
+    "CA": "加拿大", "AU": "澳大利亚", "OTHER": "其他",
+}
 # --------------------------------------------------------------------
 
 UA = "clash-verge/v2.4.2"
@@ -76,28 +80,33 @@ def node_key(p):
 
 
 def region_of(p):
-    """按节点名里的旗帜 emoji / 国家关键词判断地区。"""
+    """按节点名旗帜/关键词判断地区（返回代码）。"""
     name = str(p.get("name", ""))
     n = name.lower()
     rules = [
-        ("US", ["🇺🇸", "美国", "usa", "united states", "us_", "_us", "-us", "us ", " u.s.", "洛杉矶", "纽约", "硅谷"]),
-        ("JP", ["🇯🇵", "日本", "japan", "jp", "东京", "大阪"]),
-        ("KR", ["🇰🇷", "韩国", "korea", "kr", "首尔", "韩国"]),
-        ("HK", ["🇭🇰", "香港", "hong kong", "hk", "hkg"]),
-        ("RU", ["🇷🇺", "俄罗斯", "russia", "ru", "莫斯科", "圣彼得堡"]),
+        ("HK", ["🇭🇰", "香港", "hong kong", "hongkong", "hkg", "hk-", "hk_", "-hk"]),
+        ("TW", ["🇹🇼", "台湾", "taiwan", "tw-", "tw_"]),
+        ("JP", ["🇯🇵", "日本", "japan", "东京", "大阪", "jp-", "jp_", "-jp"]),
+        ("KR", ["🇰🇷", "韩国", "korea", "首尔", "kr-", "kr_", "-kr"]),
+        ("US", ["🇺🇸", "美国", "usa", "united states", "洛杉矶", "纽约", "硅谷", "us_", "_us", "-us"]),
+        ("RU", ["🇷🇺", "俄罗斯", "russia", "莫斯科", "圣彼得堡", "ru-", "ru_"]),
+        ("SG", ["🇸🇬", "新加坡", "singapore", "sg-", "sg_"]),
+        ("GB", ["🇬🇧", "英国", "uk", "london", "伦敦"]),
+        ("DE", ["🇩🇪", "德国", "germany", "法兰克福", "de-", "de_"]),
+        ("FR", ["🇫🇷", "法国", "france", "fr-", "fr_"]),
+        ("CA", ["🇨🇦", "加拿大", "canada", "ca-", "ca_"]),
+        ("AU", ["🇦🇺", "澳大利亚", "australia", "悉尼", "au-", "au_"]),
     ]
     for code, kws in rules:
         for kw in kws:
-            if kw in n or kw in name:
+            if kw in n:
                 return code
     return "OTHER"
 
 
 def tcp_alive(p):
     try:
-        s = socket.create_connection(
-            (str(p["server"]), int(p["port"])), timeout=TCP_TIMEOUT
-        )
+        s = socket.create_connection((str(p["server"]), int(p["port"])), timeout=TCP_TIMEOUT)
         s.close()
         return True
     except Exception:
@@ -117,37 +126,21 @@ def load_template():
     return tpl
 
 
-def select_nodes(alive, dead, full_pool=None):
-    """按地区配额精选节点：保证每个必需地区 >= REGION_MIN，总数 >= TARGET_TOTAL。
-
-    关键：机房 IP 探测会误杀 HK/KR 等节点（这些节点往往禁止机房但允许家庭网络），
-    因此必需地区的配额节点直接从全量池选取，不依赖机房 TCP 结果。
-    """
-    by_region = {r: [] for r in REQUIRED_REGIONS + ["OTHER"]}
+def select_nodes(alive, dead, full_pool):
+    """按地区配额精选：必需地区从全量池保底，其余用机房存活节点填充。"""
+    by_region = {}
     for p in alive:
-        by_region[region_of(p)].append(p)
-    for r, ps in by_region.items():
-        log(f"  地区 {r}: {len(ps)} 个机房存活节点")
+        by_region.setdefault(region_of(p), []).append(p)
 
-    # 必需地区：机房存活不足时，从全量池补齐（这些节点由 FlClash 在用户网络里测速）
-    if full_pool:
-        alive_keys = {node_key(p) for p in alive}
-        full_by_region = {r: [] for r in REQUIRED_REGIONS}
-        for p in full_pool:
-            r = region_of(p)
-            if r in REQUIRED_REGIONS and node_key(p) not in alive_keys:
-                full_by_region[r].append(p)
-        for r in REQUIRED_REGIONS:
-            have = len(by_region[r])
-            if have < REGION_MIN:
-                need = REGION_MIN - have
-                by_region[r].extend(full_by_region[r][:need])
-                log(f"  地区 {r} 机房存活不足，从全量池补 {need} 个（交由 FlClash 实测）")
+    # 全量池按地区分组
+    full_by_region = {}
+    for p in full_pool:
+        full_by_region.setdefault(region_of(p), []).append(p)
 
-    chosen = []
-    seen = set()
+    alive_keys = {node_key(p) for p in alive}
+    chosen, seen = [], set()
 
-    def add(pool, n):
+    def add_from(pool, n):
         cnt = 0
         for p in pool:
             k = node_key(p)
@@ -160,44 +153,48 @@ def select_nodes(alive, dead, full_pool=None):
                 break
         return cnt
 
-    # 1) 先满足各地区最低配额（地区节点从对应地区池取，不用 OTHER 冒充）
-    for r in REQUIRED_REGIONS:
-        got = add(by_region[r], REGION_MIN)
-        if got < REGION_MIN:
-            log(f"  警告：{r} 实际只有 {got} 个节点，低于配额 {REGION_MIN}")
+    # 1) 必需地区配额：机房存活优先，不足则从全量池补（避免机房误杀）
+    for r, need in REGION_MIN.items():
+        got = add_from(by_region.get(r, []), need)
+        if got < need:
+            extra = [p for p in full_by_region.get(r, []) if node_key(p) not in alive_keys]
+            got2 = add_from(extra, need - got)
+            log(f"  {r} 机房存活 {got} + 全量池补 {got2} = {got+got2}")
+        else:
+            log(f"  {r} 机房存活配额 {got}")
 
-    # 2) 补足到目标总数：各地区按比例均衡补充
-    def fill_more():
-        # 轮转各地区，优先补足必需地区，最后 OTHER
-        order = REQUIRED_REGIONS + ["OTHER"]
+    # 2) 补足到目标总数：先按各必需地区继续补，再补其他地区
+    def fill(limit):
+        order = list(REGION_MIN.keys()) + [r for r in full_by_region if r not in REGION_MIN] + ["OTHER"]
         progress = True
-        while len(chosen) < TARGET_TOTAL and progress:
+        while len(chosen) < limit and progress:
             progress = False
             for r in order:
-                if len(chosen) >= TARGET_TOTAL:
+                if len(chosen) >= limit:
                     break
                 before = len(chosen)
-                add(by_region[r], 25)
+                add_from(by_region.get(r, []), 30)
+                if len(chosen) == before:
+                    add_from(full_by_region.get(r, []), 30)
                 if len(chosen) > before:
                     progress = True
 
-    fill_more()
-
-    # 3) 若仍不足（存活节点太少），用未测节点补足
+    fill(TARGET_TOTAL)
     if len(chosen) < TARGET_TOTAL:
-        log(f"存活节点不足 {TARGET_TOTAL}，用未测节点补足")
-        add(dead, TARGET_TOTAL - len(chosen))
-
+        log(f"警告：全量池不足 {TARGET_TOTAL}，最终 {len(chosen)} 个")
     return chosen[:max(TARGET_TOTAL, 200)]
 
 
 def build_config(nodes, tpl):
-    """生成配置：纯 ASCII 节点名 + 复用 sub.yaml 策略组。"""
+    """生成配置：地区前缀命名 + 地区内独立编号 + 复用 sub.yaml 策略。"""
     import copy
     named = []
-    for i, p in enumerate(nodes, 1):
+    counters = {}
+    for p in nodes:
         q = dict(p)
-        q["name"] = f"N{i:05d}"
+        r = region_of(q)
+        counters[r] = counters.get(r, 0) + 1
+        q["name"] = f"{REGION_CN.get(r, '其他')}N{counters[r]:04d}"
         named.append(q)
     names = [p["name"] for p in named]
 
@@ -219,10 +216,7 @@ def build_config(nodes, tpl):
                 continue
             newpl, seen = [], set()
             for x in pl:
-                if x in special or x in gnames:
-                    cand = [x]
-                else:
-                    cand = names
+                cand = [x] if (x in special or x in gnames) else names
                 for c in cand:
                     if c not in seen:
                         seen.add(c)
@@ -240,14 +234,12 @@ def build_config(nodes, tpl):
              "url": "http://www.gstatic.com/generate_204", "interval": 300},
         ]
         cfg["rules"] = ["MATCH,SELECT"]
-
     return yaml.safe_dump(cfg, allow_unicode=False, sort_keys=False, default_flow_style=False)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="sub-free.yaml")
-    ap.add_argument("--no-probe", action="store_true")
     args = ap.parse_args()
 
     allp = []
@@ -281,13 +273,12 @@ def main():
 
     chosen = select_nodes(alive, dead, full_pool=uniq)
 
-    # 统计最终地区分布
     from collections import Counter
     c = Counter(region_of(p) for p in chosen)
     log(f"精选 {len(chosen)} 个，地区分布: {dict(c)}")
-    for r in REQUIRED_REGIONS:
-        if c.get(r, 0) < REGION_MIN:
-            log(f"警告：{r} 只有 {c.get(r,0)} 个，低于 {REGION_MIN}")
+    for r, need in REGION_MIN.items():
+        flag = "OK" if c.get(r, 0) >= need else "不足"
+        log(f"  {flag} {r}: {c.get(r,0)} / {need}")
 
     tpl = load_template()
     out = build_config(chosen, tpl)
