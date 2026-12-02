@@ -2,8 +2,8 @@ name: 每日更新免费合并订阅
 
 on:
   schedule:
-    # 北京时间 04:00 = UTC 20:00（前一天）
-    - cron: '0 20 * * *'
+    # 北京时间 04:07 = UTC 20:07（前一天）
+    - cron: '7 20 * * *'
   workflow_dispatch:
 
 permissions:
