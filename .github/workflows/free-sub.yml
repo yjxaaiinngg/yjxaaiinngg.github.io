@@ -37,5 +37,6 @@ jobs:
             echo "内容未变化，无需提交"
           else
             git commit -m "更新免费合并订阅 $(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
+            git pull --rebase origin main
             git push
           fi
