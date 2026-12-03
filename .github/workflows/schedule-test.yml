@@ -1,0 +1,13 @@
+name: schedule-test
+on:
+  schedule:
+    - cron: '32 2 * * *'
+  workflow_dispatch:
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 打印触发时间
+        run: |
+          echo "TRIGGERED_BY_SCHEDULE at $(date -u)"
+          echo "北京时间 $(TZ=Asia/Shanghai date)"
