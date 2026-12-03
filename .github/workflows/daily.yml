@@ -3,7 +3,7 @@ name: 每日更新 Clash 订阅
 on:
   schedule:
     # GitHub 的 cron 用 UTC。北京时间 03:07 = UTC 19:07（前一天）
-    - cron: '7 19 * * *'   # 北京时间 03:00
+    - cron: '20 2 * * *'   # 北京时间 03:00
   workflow_dispatch:      # 允许在 Actions 页面手动点一次测试
 
 permissions:
